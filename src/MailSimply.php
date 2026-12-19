@@ -10,7 +10,7 @@ final class MailSimply
      * The application version. A release is tagged v<VERSION>, and
      * build/release.sh refuses a tag that says otherwise.
      */
-    public const string VERSION = '1.2.0';
+    public const string VERSION = '1.2.1';
 
     /**
      * Get the formatted version.
