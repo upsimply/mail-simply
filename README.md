@@ -23,12 +23,12 @@ A small, self-hosted webmail for IMAP and SMTP, built to sit next to a hosting c
 
 ## Install
 
-Download the zip from the [latest release](https://github.com/wpsimply/mail-simply/releases/latest). It holds only the files a server needs, inside a single `mail-simply/` directory:
+Download the zip from the [latest release](https://github.com/upsimply/mail-simply/releases/latest). It holds only the files a server needs, inside a single `mail-simply/` directory:
 
 ```sh
 version=0.1.0
-curl -fsSLO "https://github.com/wpsimply/mail-simply/releases/download/v${version}/mail-simply-${version}.zip"
-curl -fsSLO "https://github.com/wpsimply/mail-simply/releases/download/v${version}/mail-simply-${version}.zip.sha256"
+curl -fsSLO "https://github.com/upsimply/mail-simply/releases/download/v${version}/mail-simply-${version}.zip"
+curl -fsSLO "https://github.com/upsimply/mail-simply/releases/download/v${version}/mail-simply-${version}.zip.sha256"
 sha256sum -c "mail-simply-${version}.zip.sha256"
 unzip -q "mail-simply-${version}.zip" -d /var/www
 cd /var/www/mail-simply && cp .env.example .env
@@ -37,12 +37,12 @@ cd /var/www/mail-simply && cp .env.example .env
 ### With Composer
 
 ```sh
-composer create-project wpsimply/mail-simply /var/www/mail-simply
+composer create-project upsimply/mail-simply /var/www/mail-simply
 ```
 
 This installs the runtime files and leaves out the tests, examples and CI files, like the release zip. It also copies `.env.example` to `.env` and sets the storage directories to `0700`.
 
-To pin Mail Simply in another project instead, `composer require wpsimply/mail-simply`, point the web server at `vendor/wpsimply/mail-simply/public`, and set `MAIL_SIMPLY_HOME` in the real environment (the PHP-FPM pool's `env[...]`, or `fastcgi_param` in nginx) to a directory outside `vendor/` that holds `.env`, `config.php` and `storage/`. `MAIL_SIMPLY_HOME` can't be set in `.env`, because it decides where `.env` is read from.
+To pin Mail Simply in another project instead, `composer require upsimply/mail-simply`, point the web server at `vendor/upsimply/mail-simply/public`, and set `MAIL_SIMPLY_HOME` in the real environment (the PHP-FPM pool's `env[...]`, or `fastcgi_param` in nginx) to a directory outside `vendor/` that holds `.env`, `config.php` and `storage/`. `MAIL_SIMPLY_HOME` can't be set in `.env`, because it decides where `.env` is read from.
 
 ### Permissions
 

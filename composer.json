@@ -1,13 +1,13 @@
 {
-    "name": "wpsimply/mail-simply",
+    "name": "upsimply/mail-simply",
     "description": "A small, self-hosted webmail for IMAP and SMTP with one-time sign-on, built to sit next to a hosting control panel the way Roundcube does.",
     "type": "project",
     "license": "MIT",
     "keywords": ["webmail", "imap", "smtp", "dovecot", "sso", "roundcube"],
-    "homepage": "https://github.com/wpsimply/mail-simply",
+    "homepage": "https://github.com/upsimply/mail-simply",
     "support": {
-        "issues": "https://github.com/wpsimply/mail-simply/issues",
-        "source": "https://github.com/wpsimply/mail-simply"
+        "issues": "https://github.com/upsimply/mail-simply/issues",
+        "source": "https://github.com/upsimply/mail-simply"
     },
     "require": {
         "php": ">=8.4",
