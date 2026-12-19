@@ -3,7 +3,8 @@
 A small, self-hosted webmail for IMAP and SMTP, built to sit next to a hosting control panel the way Roundcube does: the panel signs the customer in with a one-time link, and the session opens their mailbox through Dovecot's master user, with no mailbox password anywhere. A password form is there too, for everyone else.
 
 - Folders with unread counts, nested folders, special folders found by their SPECIAL-USE flags or their usual names (in English and Hungarian), create, rename and delete, drag messages onto a folder to move them
-- Message list newest first, page by page, with previews, attachment, answered and forwarded markers; search sender, recipients and subject (and, on request, the text), filter by unread or flagged
+- Message list newest first, page by page, with previews, attachment, answered and forwarded markers; search sender, recipients and subject (and, on request, the text), filter by unread or starred
+- Starred: the starred messages of every folder in one list
 - Select several messages at once: mark read or unread, flag, move, delete; empty the trash and the junk folder
 - Read HTML mail safely: cleaned on the server, shown in a sandboxed frame that runs no script, with images from the web blocked until the reader asks for them (for one message, or always for a sender or their whole domain). Plain-text mail is shown with its links, quotes and format=flowed
 - Attachments listed with image thumbnails, downloaded in full as they stream from the server; download a whole message as `.eml`

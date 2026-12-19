@@ -109,10 +109,12 @@ final class ComposeTest extends TestCase
         $compose = $this->compose($config, $mailbox, $uploads);
 
         $first = $compose->saveDraft(['to' => self::BOB, 'subject' => 'Draft one', 'html' => '<p>First <img src="data:image/png;base64,iVBORw0KGgo="></p>', 'attachments' => ['u:'.$upload['id']]]);
+        $mailbox->flag('Drafts', [(int) $first['uid']], 'flagged', true);
         $second = $compose->saveDraft(['to' => self::BOB, 'subject' => 'Draft two', 'html' => '<p>Second <img src="data:image/png;base64,iVBORw0KGgo="></p>', 'attachments' => ['u:'.$upload['id']], 'draft' => $first]);
 
         self::assertSame('Drafts', $second['folder']);
         self::assertSame(['Draft two'], array_column($mailbox->messages('Drafts', 1, 50)['messages'], 'subject'), 'The newer version replaces the older.');
+        self::assertSame([true], array_column(array_column($mailbox->messages('Drafts', 1, 50)['messages'], 'flags'), 'flagged'), 'It keeps the star of the older.');
 
         $reopened = $compose->prefill('draft', 'Drafts', (int) $second['uid'], 'UTC');
         self::assertSame('Draft two', $reopened['subject']);

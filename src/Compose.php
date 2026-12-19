@@ -399,6 +399,10 @@ final class Compose
         $this->discardPrevious($draft, null, null);
     }
 
+    /**
+     * Delete the saved version of a draft. The version kept in its place, if
+     * any, takes over its star.
+     */
     private function discardPrevious(mixed $draft, ?string $keepFolder, ?int $keepUid): void
     {
         if (! is_array($draft) || ! is_string($draft['folder'] ?? null) || ! is_int($draft['uid'] ?? null)) {
@@ -414,6 +418,10 @@ final class Compose
             $message = $this->mailbox->message($draft['folder'], $draft['uid'], false);
 
             if ($message['flags']['draft'] || $this->mailbox->role($draft['folder']) === 'drafts') {
+                if ($message['flags']['flagged'] && $keepFolder !== null && $keepUid !== null) {
+                    $this->mailbox->flag($keepFolder, [$keepUid], 'flagged', true);
+                }
+
                 $this->mailbox->discard($draft['folder'], $draft['uid']);
             }
         } catch (UserError|CommandFailed) {

@@ -93,7 +93,7 @@ final class Config
     private static function defaults(string $root): array
     {
         return [
-            'title' => 'Mail Simply',
+            'title' => 'upsimply mail',
             'panel_url' => null,
             'support_url' => null,
             // The interface language when neither the user nor the browser

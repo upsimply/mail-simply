@@ -186,6 +186,8 @@ final class Client
             return [];
         }
 
+        // A folder that cannot be opened leaves none open.
+        $this->selected = null;
         $response = $this->command($writable ? 'SELECT' : 'EXAMINE', [$this->mailbox($folder)]);
         $this->selected = $key;
         $info = [];
