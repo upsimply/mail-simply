@@ -12,13 +12,35 @@ final class Http
 {
     /**
      * The language for this request: the mailbox's own choice when one is
-     * signed in, then the browser's, then the configured default.
+     * signed in, then the one picked on the sign-in page, then the browser's,
+     * then the configured default.
      */
     public static function lang(Config $config, ?string $address = null): Lang
     {
-        $preferred = $address === null ? null : Api::preferences($config, $address)->language();
+        $preferred = ($address === null ? null : Api::preferences($config, $address)->language()) ?? self::pickedLanguage();
 
         return new Lang(Lang::negotiate($preferred, $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null, $config->string('language')));
+    }
+
+    /**
+     * The language picked on the sign-in page, kept in a cookie.
+     */
+    public static function pickedLanguage(): ?string
+    {
+        $code = $_COOKIE['lang'] ?? null;
+
+        return is_string($code) && Lang::isAvailable($code) ? $code : null;
+    }
+
+    /**
+     * The theme this browser chose, kept in a cookie. Null means it follows
+     * the system, which only the browser knows.
+     */
+    public static function theme(): ?string
+    {
+        $theme = $_COOKIE['theme'] ?? null;
+
+        return in_array($theme, ['light', 'dark'], true) ? $theme : null;
     }
 
     /**

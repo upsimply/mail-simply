@@ -1,5 +1,5 @@
 /*
- * Mail Simply interface. Plain Alpine.js, no build step.
+ * The webmail interface. Plain Alpine.js, no build step.
  *
  * Message bodies never touch this document: they render in a sandboxed frame
  * (frame.php) that runs no script. This file only ever puts message data on
@@ -9,6 +9,11 @@ document.addEventListener('alpine:init', () => {
     const LANG = JSON.parse(document.getElementById('mail-simply-lang')?.textContent || '{}');
     const LINES = LANG.lines || {};
     const COLLAPSED_KEY = 'mail-simply:collapsed';
+    // The list of starred messages, opened like a folder. No folder can have this name.
+    const STARRED = '*starred';
+    const APP_NAME = document.querySelector('meta[name="application-name"]')?.content || '';
+    // The message bodies already sized and wired, each a document of its own.
+    const preparedBodies = new WeakSet();
     const POLL_INTERVAL = 45000;
     const AUTOSAVE_INTERVAL = 30000;
     const EMAIL = /^[^\s@<>(),;:"\\[\]]+@[^\s@<>(),;:"\\[\]]+\.[^\s@<>(),;:"\\[\]]+$/;
@@ -21,6 +26,27 @@ document.addEventListener('alpine:init', () => {
         }
 
         return line;
+    };
+
+    /**
+     * The server numbers messages folder by folder, so a message is known by
+     * its folder and its number together.
+     */
+    const keyOf = (folder, uid) => folder + '/' + uid;
+
+    /**
+     * The folders and numbers behind the keys given: one list for each folder.
+     */
+    const byFolder = (keys) => {
+        const folders = new Map();
+
+        for (const key of keys) {
+            const at = key.lastIndexOf('/');
+            const folder = key.slice(0, at);
+            folders.set(folder, [...(folders.get(folder) || []), Number(key.slice(at + 1))]);
+        }
+
+        return [...folders];
     };
 
     const storage = {
@@ -85,17 +111,7 @@ document.addEventListener('alpine:init', () => {
         });
     };
 
-    const FOLDER_ICONS = {
-        inbox: '<svg viewBox="0 0 20 20"><path d="M3 11h4l1 2h4l1-2h4M3 11l2-6h10l2 6v4H3z"/></svg>',
-        drafts: '<svg viewBox="0 0 20 20"><path d="M4 16h3l8.5-8.5-3-3L4 13v3Z"/></svg>',
-        sent: '<svg viewBox="0 0 20 20"><path d="m3 10 14-6-5 14-2.5-5.5L3 10Z"/></svg>',
-        junk: '<svg viewBox="0 0 20 20"><path d="M10 3 3 16h14L10 3ZM10 8v4M10 14v.5"/></svg>',
-        trash: '<svg viewBox="0 0 20 20"><path d="M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10"/></svg>',
-        archive: '<svg viewBox="0 0 20 20"><path d="M3 4h14v4H3zM4 8v8h12V8M8 11h4"/></svg>',
-        folder: '<svg viewBox="0 0 20 20"><path d="M3 5h5l2 2h7v9H3z"/></svg>',
-    };
-
-    const ROLE_NAMES = { inbox: 'Inbox', drafts: 'Drafts', sent: 'Sent', junk: 'Junk', trash: 'Trash', archive: 'Archive' };
+    const ROLE_NAMES = { inbox: 'Inbox', starred: 'Starred', drafts: 'Drafts', sent: 'Sent', junk: 'Junk', trash: 'Trash', archive: 'Archive' };
 
     let toastId = 0;
 
@@ -116,7 +132,7 @@ document.addEventListener('alpine:init', () => {
         messages: [],
         page: 1,
         pages: 1,
-        total: 0,
+        total: null,
         selected: [],
         lastSelected: null,
         query: '',
@@ -129,14 +145,18 @@ document.addEventListener('alpine:init', () => {
         listToken: 0,
 
         view: 'list',
-        uid: null,
+        // The key of the message open in the reader.
+        opened: null,
         message: null,
         messageLoading: false,
         messageToken: 0,
         blocked: 0,
         remoteAllowed: false,
         plainView: false,
+        frameHtml: true,
+        shownFrame: '',
         frameObserver: null,
+        bodyWatch: null,
 
         composer: null,
         autosaveTimer: null,
@@ -144,10 +164,26 @@ document.addEventListener('alpine:init', () => {
         settingsForm: null,
         folderDialog: null,
         problemsDialog: null,
+        question: null,
+        // A press that began in a dialog and ended beside it, as selecting text can, does not close it.
+        pressedOutside: false,
         toasts: [],
 
         async init() {
+            // The message shown is a document of its own, and is told the theme.
+            document.addEventListener('themechange', ({ detail }) => {
+                const shown = this.$refs.frame?.contentDocument?.documentElement;
+
+                if (shown) {
+                    shown.dataset.theme = detail;
+                }
+            });
+
             const params = new URLSearchParams(window.location.search);
+
+            // A mail server may take its time, but not behind a loading screen.
+            window.setTimeout(() => document.querySelector('.app-loading')?.classList.add('is-slow'), 8000);
+            window.setTimeout(() => this.reveal(false), 20000);
 
             try {
                 const session = await this.api('session');
@@ -156,14 +192,19 @@ document.addEventListener('alpine:init', () => {
                 this.limits = session.limits;
                 this.quota = session.quota;
                 this.folders = session.folders;
+                Alpine.effect(() => { document.title = this.pageTitle(); });
+                this.$watch('frameUrl()', () => this.watchBody());
             } catch (error) {
+                this.reveal(false);
                 this.toast(error.message, 'error');
                 return;
             }
 
+            this.loadingStep(this.t('Loading your messages'), 80);
+
             const requested = params.get('folder');
             const inbox = this.folders.find((item) => item.role === 'inbox') || this.folders.find((item) => item.selectable);
-            const initial = requested && this.folders.some((item) => item.id === requested) ? requested : inbox?.id;
+            const initial = requested && (requested === STARRED || this.folders.some((item) => item.id === requested)) ? requested : inbox?.id;
 
             this.query = this.activeQuery = params.get('q') || '';
             this.page = Math.max(1, parseInt(params.get('page') || '1', 10) || 1);
@@ -176,14 +217,14 @@ document.addEventListener('alpine:init', () => {
             const uid = parseInt(params.get('uid') || '', 10);
 
             if (uid > 0) {
-                this.openMessage(uid);
+                this.openMessage({ folder: params.get('in') || this.folder, uid });
             }
 
             if (params.get('compose') !== null) {
                 this.composeMailto('mailto:' + (params.get('to') || ''));
             }
 
-            this.updateTitle();
+            this.reveal();
             window.setInterval(() => this.poll(), POLL_INTERVAL);
             window.addEventListener('popstate', () => window.location.reload());
             window.addEventListener('beforeunload', (event) => {
@@ -195,6 +236,40 @@ document.addEventListener('alpine:init', () => {
         },
 
         t: translate,
+
+        // ---- Loading screen ----
+
+        loadingStep(text, percent) {
+            const screen = document.querySelector('.app-loading');
+
+            if (screen) {
+                screen.querySelector('.app-loading-step').textContent = text;
+                screen.style.setProperty('--percent', percent);
+                screen.classList.toggle('is-full', percent === 100);
+            }
+        },
+
+        // The loading screen makes way for the app. That waits for the fonts, so
+        // that nothing is seen to jump, unless they are slow to come. When
+        // loading failed there is nothing to finish, and the app opens at once.
+        async reveal(complete = true) {
+            const root = document.documentElement;
+            const pause = (time) => new Promise((resolve) => window.setTimeout(resolve, time));
+
+            if (complete) {
+                await this.$nextTick();
+                await Promise.race([document.fonts.ready, pause(1500)]);
+                this.loadingStep(this.t('Your mailbox is ready'), 100);
+                await pause(400);
+            }
+
+            if (root.classList.contains('is-loading')) {
+                root.classList.replace('is-loading', 'is-opening');
+                await pause(700);
+                root.classList.remove('is-opening');
+                document.querySelector('.app-loading')?.remove();
+            }
+        },
 
         // ---- Server ----
 
@@ -228,6 +303,36 @@ document.addEventListener('alpine:init', () => {
             return payload.data;
         },
 
+        // ---- Questions ----
+
+        /**
+         * Ask before going on, in a dialog of the app's own. Resolves to null
+         * when the answer is no; otherwise to true, or to what was typed when
+         * the question has a field. No button has the focus at first, so a
+         * stray Enter answers nothing.
+         */
+        ask(text, { title = this.t('Are You Sure?'), yes, danger = false, field = null, value = '' }) {
+            return new Promise((resolve) => {
+                this.question = { title, text, yes, danger, field, value, resolve };
+                this.$nextTick(() => {
+                    this.$refs.question.showModal();
+                    (field ? this.$refs.questionField : this.$refs.question).focus();
+                });
+            });
+        },
+
+        answer(value) {
+            const question = this.question;
+
+            if (!question) {
+                return;
+            }
+
+            this.$refs.question.close();
+            this.question = null;
+            question.resolve(value);
+        },
+
         sessionEnded(message) {
             if (this.composer?.dirty) {
                 // Keep what was written on screen; reloading would lose it.
@@ -242,7 +347,12 @@ document.addEventListener('alpine:init', () => {
             const params = new URLSearchParams();
 
             if (this.folder) params.set('folder', this.folder);
-            if (this.uid) params.set('uid', String(this.uid));
+
+            for (const [folder, [uid]] of byFolder(this.opened ? [this.opened] : [])) {
+                if (folder !== this.folder) params.set('in', folder);
+                params.set('uid', String(uid));
+            }
+
             if (this.page > 1) params.set('page', String(this.page));
             if (this.activeQuery) params.set('q', this.activeQuery);
 
@@ -256,15 +366,19 @@ document.addEventListener('alpine:init', () => {
         // ---- Folders ----
 
         currentFolder() {
-            return this.folders.find((item) => item.id === this.folder) || null;
+            return this.folder === STARRED ? this.starredFolder() : this.findFolder(this.folder);
+        },
+
+        findFolder(id) {
+            return this.folders.find((item) => item.id === id) || null;
+        },
+
+        starredFolder() {
+            return { id: STARRED, name: 'Starred', path: this.t('Starred'), role: 'starred', depth: 0, parent: null, selectable: true, unread: 0, total: this.folder === STARRED ? this.total : null };
         },
 
         folderName(item) {
             return item.role && ROLE_NAMES[item.role] && item.depth === 0 ? this.t(ROLE_NAMES[item.role]) : item.name;
-        },
-
-        folderIcon(role) {
-            return FOLDER_ICONS[role] || FOLDER_ICONS.folder;
         },
 
         hasChildren(item) {
@@ -273,8 +387,7 @@ document.addEventListener('alpine:init', () => {
 
         visibleFolders() {
             const hidden = new Set();
-
-            return this.folders.filter((item) => {
+            const visible = this.folders.filter((item) => {
                 if (item.parent && (hidden.has(item.parent) || this.collapsed[item.parent])) {
                     hidden.add(item.id);
                     return false;
@@ -282,6 +395,12 @@ document.addEventListener('alpine:init', () => {
 
                 return true;
             });
+
+            // Starred comes after the inbox and the folders in it.
+            const next = visible.findIndex((item) => item.depth === 0 && item.role !== 'inbox');
+            visible.splice(next < 0 ? visible.length : next, 0, this.starredFolder());
+
+            return visible;
         },
 
         toggleCollapsed(id) {
@@ -289,16 +408,25 @@ document.addEventListener('alpine:init', () => {
             storage.write(COLLAPSED_KEY, this.collapsed);
         },
 
-        moveTargets() {
-            return this.folders.filter((item) => item.selectable && item.id !== this.folder);
+        moveTargets(from = this.folder) {
+            return this.folders.filter((item) => item.selectable && item.id !== from);
         },
 
         isTrashLike() {
             return ['trash', 'junk'].includes(this.currentFolder()?.role);
         },
 
-        isDraftFolder() {
-            return this.currentFolder()?.role === 'drafts';
+        isStarredList() {
+            return this.folder === STARRED;
+        },
+
+        // Whether the list may show the draft just saved, sent or discarded.
+        listsDrafts() {
+            return this.isStarredList() || this.currentFolder()?.role === 'drafts';
+        },
+
+        isDraft(message) {
+            return this.findFolder(message?.folder)?.role === 'drafts';
         },
 
         async openFolder(id) {
@@ -312,6 +440,9 @@ document.addEventListener('alpine:init', () => {
             this.folder = id;
             this.query = this.activeQuery = '';
             this.filterUnread = this.filterFlagged = false;
+            this.total = null;
+            this.messages = [];
+            this.pages = 1;
             this.closeMessage();
             await this.reloadList(true);
         },
@@ -321,7 +452,6 @@ document.addEventListener('alpine:init', () => {
                 const data = await this.api('folders');
                 this.folders = data.folders;
                 this.quota = data.quota;
-                this.updateTitle();
             } catch (error) {
                 this.toast(error.message, 'error');
             }
@@ -370,7 +500,7 @@ document.addEventListener('alpine:init', () => {
         async deleteFolder() {
             const current = this.currentFolder();
 
-            if (!current || !window.confirm(this.t('Delete the folder ":name" and every message in it?', { name: current.name }))) {
+            if (!current || !await this.ask(this.t('Delete the folder ":name" and every message in it?', { name: current.name }), { yes: this.t('Delete'), danger: true })) {
                 return;
             }
 
@@ -390,6 +520,11 @@ document.addEventListener('alpine:init', () => {
             this.activeQuery = this.query.trim();
             this.closeMessage();
             this.reloadList(true);
+        },
+
+        /** How many rows stand in for the messages of a folder that is loading: none for one known to be empty. */
+        placeholderRows() {
+            return this.listLoading && !this.messages.length ? Math.min(this.currentFolder()?.total ?? 20, 20) : 0;
         },
 
         async reloadList(resetPage) {
@@ -421,24 +556,26 @@ document.addEventListener('alpine:init', () => {
             }
 
             try {
-                const params = { folder: this.folder, page: String(this.page) };
+                const params = { page: String(this.page) };
+
+                if (!this.isStarredList()) params.folder = this.folder;
 
                 if (this.activeQuery) params.q = this.activeQuery;
                 if (this.activeQuery && this.searchBody) params.body = '1';
                 if (this.filterUnread) params.unread = '1';
                 if (this.filterFlagged) params.flagged = '1';
 
-                const data = await this.api('messages', params);
+                const data = await this.api(this.isStarredList() ? 'starred' : 'messages', params);
 
                 if (token !== this.listToken) {
                     return;
                 }
 
-                this.messages = data.messages;
+                this.messages = data.messages.map((message) => ({ ...message, key: keyOf(message.folder, message.uid) }));
                 this.page = data.page;
                 this.pages = data.pages;
                 this.total = data.total;
-                this.selected = this.selected.filter((uid) => data.messages.some((message) => message.uid === uid));
+                this.selected = this.selected.filter((key) => this.messages.some((message) => message.key === key));
                 this.listError = '';
             } catch (error) {
                 if (token === this.listToken && !silent) {
@@ -466,11 +603,11 @@ document.addEventListener('alpine:init', () => {
 
             return folder.unread > 0
                 ? this.t(':total messages, :unread unread', { total: folder.total, unread: folder.unread })
-                : this.t(':total messages', { total: folder.total });
+                : this.t(folder.total === 1 ? ':total message' : ':total messages', { total: folder.total });
         },
 
         correspondent(message) {
-            const role = this.currentFolder()?.role;
+            const role = this.findFolder(message.folder)?.role;
             const people = role === 'sent' || role === 'drafts' ? message.to : message.from;
             const names = people.map((person) => person.name || person.email);
 
@@ -481,25 +618,25 @@ document.addEventListener('alpine:init', () => {
             return (role === 'sent' || role === 'drafts' ? this.t('To:') + ' ' : '') + names.join(', ');
         },
 
-        toggleSelect(uid, event) {
-            const index = this.messages.findIndex((message) => message.uid === uid);
+        toggleSelect(key, event) {
+            const index = this.messages.findIndex((message) => message.key === key);
 
             if (event?.shiftKey && this.lastSelected !== null) {
-                const from = this.messages.findIndex((message) => message.uid === this.lastSelected);
+                const from = this.messages.findIndex((message) => message.key === this.lastSelected);
                 const [start, end] = from < index ? [from, index] : [index, from];
-                const range = this.messages.slice(start, end + 1).map((message) => message.uid);
+                const range = this.messages.slice(start, end + 1).map((message) => message.key);
                 this.selected = [...new Set([...this.selected, ...range])];
-            } else if (this.selected.includes(uid)) {
-                this.selected = this.selected.filter((candidate) => candidate !== uid);
+            } else if (this.selected.includes(key)) {
+                this.selected = this.selected.filter((candidate) => candidate !== key);
             } else {
-                this.selected = [...this.selected, uid];
+                this.selected = [...this.selected, key];
             }
 
-            this.lastSelected = uid;
+            this.lastSelected = key;
         },
 
         toggleAll(on) {
-            this.selected = on ? this.messages.map((message) => message.uid) : [];
+            this.selected = on ? this.messages.map((message) => message.key) : [];
         },
 
         allSelected() {
@@ -511,37 +648,40 @@ document.addEventListener('alpine:init', () => {
         },
 
         selectedAllFlagged() {
-            return this.selected.length > 0 && this.selected.every((uid) => this.messages.find((message) => message.uid === uid)?.flags.flagged);
+            return this.selected.length > 0 && this.selected.every((key) => this.messages.find((message) => message.key === key)?.flags.flagged);
         },
 
         async flagSelected(flag, on) {
             await this.setFlag([...this.selected], flag, on);
         },
 
-        async setFlag(uids, flag, on) {
+        async setFlag(keys, flag, on) {
             const previous = new Map();
 
             for (const message of this.messages) {
-                if (uids.includes(message.uid)) {
-                    previous.set(message.uid, message.flags[flag]);
+                if (keys.includes(message.key)) {
+                    previous.set(message.key, message.flags[flag]);
+
+                    if (flag === 'seen' && message.flags.seen !== on) {
+                        this.adjustUnread(message.folder, on ? -1 : 1);
+                    }
+
                     message.flags[flag] = on;
                 }
             }
 
-            if (this.message && uids.includes(this.message.uid)) {
+            if (this.message && keys.includes(this.message.key)) {
                 this.message.flags[flag] = on;
             }
 
-            if (flag === 'seen') {
-                this.adjustUnread(this.folder, [...previous.values()].filter((was) => was !== on).length * (on ? -1 : 1));
-            }
-
             try {
-                await this.api('flag', {}, { folder: this.folder, uids, flag, on });
+                for (const [folder, uids] of byFolder(keys)) {
+                    await this.api('flag', {}, { folder, uids, flag, on });
+                }
             } catch (error) {
                 for (const message of this.messages) {
-                    if (previous.has(message.uid)) {
-                        message.flags[flag] = previous.get(message.uid);
+                    if (previous.has(message.key)) {
+                        message.flags[flag] = previous.get(message.key);
                     }
                 }
 
@@ -551,7 +691,7 @@ document.addEventListener('alpine:init', () => {
         },
 
         toggleFlag(message) {
-            this.setFlag([message.uid], 'flagged', !message.flags.flagged);
+            this.setFlag([message.key], 'flagged', !message.flags.flagged);
         },
 
         adjustUnread(folderId, delta) {
@@ -559,7 +699,6 @@ document.addEventListener('alpine:init', () => {
 
             if (folder && folder.unread !== null) {
                 folder.unread = Math.max(0, folder.unread + delta);
-                this.updateTitle();
             }
         },
 
@@ -572,57 +711,89 @@ document.addEventListener('alpine:init', () => {
                 if (folder) {
                     folder.unread = 0;
                 }
-
-                this.updateTitle();
             } catch (error) {
                 this.toast(error.message, 'error');
             }
         },
 
         async moveSelected(target) {
-            await this.moveUids([...this.selected], target);
+            await this.moveKeys([...this.selected], target);
         },
 
         async deleteSelected() {
-            await this.deleteUids([...this.selected]);
+            await this.deleteKeys([...this.selected]);
         },
 
-        async moveUids(uids, target) {
-            if (!uids.length || target === this.folder) {
+        async moveKeys(keys, target) {
+            const moving = byFolder(keys).filter(([folder]) => folder !== target);
+            const moved = moving.flatMap(([folder, uids]) => uids.map((uid) => keyOf(folder, uid)));
+
+            if (!moved.length) {
                 return;
             }
 
-            const nextUid = this.nextAfter(uids);
+            const next = this.nextAfter(moved);
+            const destination = this.findFolder(target);
 
             try {
-                await this.api('move', {}, { folder: this.folder, uids, target });
-                const name = this.folderName(this.folders.find((item) => item.id === target) || { name: target });
-                this.toast(this.t(uids.length === 1 ? 'Moved to :folder.' : ':count messages moved to :folder.', { folder: name, count: uids.length }));
-                this.removeFromList(uids, nextUid);
+                for (const [folder, uids] of moving) {
+                    await this.api('move', {}, { folder, uids, target });
+                }
+
+                const name = this.folderName(destination || { name: target });
+                this.toast(this.t(moved.length === 1 ? 'Moved to :folder.' : ':count messages moved to :folder.', { folder: name, count: moved.length }));
             } catch (error) {
-                this.toast(error.message, 'error');
+                this.listFailed(error);
+                return;
+            }
+
+            // A starred message keeps its star in another folder, and its place in the list.
+            if (this.isStarredList() && !['trash', 'junk'].includes(destination?.role)) {
+                if (moved.includes(this.opened)) {
+                    this.closeMessage();
+                }
+
+                this.selected = [];
+                this.refreshFolders();
+                this.loadList(true);
+            } else {
+                this.removeFromList(moved, next);
             }
         },
 
-        async deleteUids(uids) {
-            if (!uids.length) {
+        async deleteKeys(keys) {
+            if (!keys.length) {
                 return;
             }
 
-            if (this.isTrashLike() && !window.confirm(this.t(uids.length === 1 ? 'Delete this message forever?' : 'Delete :count messages forever?', { count: uids.length }))) {
+            if (this.isTrashLike() && !await this.ask(this.t(keys.length === 1 ? 'Delete this message forever?' : 'Delete :count messages forever?', { count: keys.length }), { yes: this.t('Delete Forever'), danger: true })) {
                 return;
             }
 
-            const nextUid = this.nextAfter(uids);
+            const next = this.nextAfter(keys);
+            let permanent = false;
 
             try {
-                const result = await this.api('delete', {}, { folder: this.folder, uids });
-                this.toast(result.permanent
-                    ? this.t(uids.length === 1 ? 'Message deleted.' : ':count messages deleted.', { count: uids.length })
-                    : this.t(uids.length === 1 ? 'Moved to the trash.' : ':count messages moved to the trash.', { count: uids.length }));
-                this.removeFromList(uids, nextUid);
+                for (const [folder, uids] of byFolder(keys)) {
+                    ({ permanent } = await this.api('delete', {}, { folder, uids }));
+                }
+
+                this.toast(permanent
+                    ? this.t(keys.length === 1 ? 'Message deleted.' : ':count messages deleted.', { count: keys.length })
+                    : this.t(keys.length === 1 ? 'Moved to the trash.' : ':count messages moved to the trash.', { count: keys.length }));
+                this.removeFromList(keys, next);
             } catch (error) {
-                this.toast(error.message, 'error');
+                this.listFailed(error);
+            }
+        },
+
+        // With messages of several folders, some may be done before one fails.
+        listFailed(error) {
+            this.toast(error.message, 'error');
+
+            if (this.isStarredList()) {
+                this.refreshFolders();
+                this.loadList(true);
             }
         },
 
@@ -630,25 +801,27 @@ document.addEventListener('alpine:init', () => {
          * The message to open once the given ones are gone: the next older
          * one, or the newer one when they were at the end.
          */
-        nextAfter(uids) {
-            if (!this.message || !uids.includes(this.message.uid)) {
+        nextAfter(keys) {
+            if (!this.message || !keys.includes(this.message.key)) {
                 return null;
             }
 
-            const index = this.messages.findIndex((message) => message.uid === this.message.uid);
-            const rest = this.messages.filter((message) => !uids.includes(message.uid));
-            const after = this.messages.slice(index + 1).find((message) => !uids.includes(message.uid));
+            const index = this.messages.findIndex((message) => message.key === this.message.key);
+            const rest = this.messages.filter((message) => !keys.includes(message.key));
+            const after = this.messages.slice(index + 1).find((message) => !keys.includes(message.key));
 
-            return after?.uid ?? rest[rest.length - 1]?.uid ?? null;
+            return after ?? rest[rest.length - 1] ?? null;
         },
 
-        removeFromList(uids, nextUid) {
-            this.messages = this.messages.filter((message) => !uids.includes(message.uid));
-            this.selected = this.selected.filter((uid) => !uids.includes(uid));
+        removeFromList(keys, next) {
+            this.messages = this.messages.filter((message) => !keys.includes(message.key));
+            this.selected = this.selected.filter((key) => !keys.includes(key));
 
-            if (this.message && uids.includes(this.message.uid)) {
-                if (nextUid && window.matchMedia('(min-width: 900px)').matches) {
-                    this.openMessage(nextUid);
+            this.total = Math.max(0, this.total - keys.length);
+
+            if (this.message && keys.includes(this.message.key)) {
+                if (next && window.matchMedia('(min-width: 960px)').matches) {
+                    this.openMessage(next);
                 } else {
                     this.closeMessage();
                 }
@@ -666,7 +839,7 @@ document.addEventListener('alpine:init', () => {
         async emptyFolder() {
             const folder = this.currentFolder();
 
-            if (!folder || !window.confirm(this.t('Delete every message in :folder forever?', { folder: this.folderName(folder) }))) {
+            if (!folder || !await this.ask(this.t('Delete every message in :folder forever?', { folder: this.folderName(folder) }), { yes: this.t('Delete Forever'), danger: true })) {
                 return;
             }
 
@@ -682,8 +855,8 @@ document.addEventListener('alpine:init', () => {
         },
 
         dragStart(event, message) {
-            const uids = this.selected.includes(message.uid) ? [...this.selected] : [message.uid];
-            event.dataTransfer.setData('application/x-mail-simply', JSON.stringify({ folder: this.folder, uids }));
+            const keys = this.selected.includes(message.key) ? [...this.selected] : [message.key];
+            event.dataTransfer.setData('application/x-mail-simply', JSON.stringify({ folder: this.folder, keys }));
             event.dataTransfer.effectAllowed = 'move';
         },
 
@@ -697,8 +870,14 @@ document.addEventListener('alpine:init', () => {
                 data = null;
             }
 
-            if (data && item.selectable && data.folder === this.folder) {
-                this.moveUids(data.uids, item.id);
+            if (!data || !item.selectable || data.folder !== this.folder) {
+                return;
+            }
+
+            if (item.id === STARRED) {
+                this.setFlag(data.keys, 'flagged', true);
+            } else {
+                this.moveKeys(data.keys, item.id);
             }
         },
 
@@ -718,7 +897,7 @@ document.addEventListener('alpine:init', () => {
                         continue;
                     }
 
-                    if (folder.id === this.folder && (count.total !== folder.total || count.uidnext !== folder.uidnext)) {
+                    if ((folder.id === this.folder || this.isStarredList()) && (count.total !== folder.total || count.uidnext !== folder.uidnext)) {
                         changed = true;
                     }
 
@@ -727,7 +906,6 @@ document.addEventListener('alpine:init', () => {
                     folder.uidnext = count.uidnext;
                 }
 
-                this.updateTitle();
 
                 if (changed && this.page === 1 && !this.listLoading) {
                     this.loadList(true);
@@ -737,42 +915,72 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
-        updateTitle() {
-            const inbox = this.folders.find((item) => item.role === 'inbox');
-            const unread = inbox?.unread || 0;
-            const base = document.title.replace(/^\(\d+\) /, '');
-            document.title = (unread > 0 ? '(' + unread + ') ' : '') + base;
+        // "Inbox (4) - you@example.com - upsimply mail", as mail apps have it: the
+        // folder with the count it has in the sidebar, or the open message.
+        pageTitle() {
+            const folder = this.currentFolder();
+            let place = '';
+
+            if (this.message) {
+                place = this.message.subject || this.t('(no subject)');
+            } else if (this.activeQuery) {
+                place = this.t('Search Results');
+            } else if (folder) {
+                const count = { drafts: folder.total, sent: 0, trash: 0 }[folder.role] ?? folder.unread;
+                place = this.folderName(folder) + (count > 0 ? ' (' + count + ')' : '');
+            }
+
+            return [place, this.address, APP_NAME].filter(Boolean).join(' - ');
         },
 
         // ---- Reading ----
 
-        async openMessage(uid) {
+        async openMessage({ folder, uid }) {
             const token = ++this.messageToken;
-            this.uid = uid;
+            const key = keyOf(folder, uid);
+            this.opened = key;
             this.view = 'reader';
             this.messageLoading = true;
             this.blocked = 0;
             this.plainView = false;
             this.syncUrl();
 
+            // The list knows who wrote, when and about what, so that is shown
+            // at once; the rest is still to come, and stays hidden until then.
+            // The body is asked for alongside, unless it may come with images
+            // from the web: whether it does is for the server to say.
+            const listed = this.messages.find((item) => item.key === key);
+
+            if (listed && this.message?.key !== key) {
+                this.remoteAllowed = false;
+                this.message = {
+                    ...listed, flags: { ...listed.flags }, cc: [], bcc: [], replyTo: [], attachments: [], unsubscribe: null,
+                    partial: true, bodyWaits: this.isTrusted(listed.from[0]?.email),
+                };
+                this.$nextTick(() => document.querySelector('.reader-pane')?.scrollTo({ top: 0 }));
+            }
+
             try {
-                const message = await this.api('message', { folder: this.folder, uid: String(uid) });
+                const message = await this.api('message', { folder, uid: String(uid) });
 
                 if (token !== this.messageToken) {
                     return;
                 }
 
                 this.remoteAllowed = message.trusted;
-                this.message = message;
-
-                const listed = this.messages.find((item) => item.uid === uid);
+                this.message = { ...message, key, partial: true };
 
                 if (listed && !listed.flags.seen) {
                     listed.flags.seen = true;
-                    this.adjustUnread(this.folder, -1);
+                    this.adjustUnread(folder, -1);
                 }
 
-                this.$nextTick(() => document.querySelector('.reader-pane')?.scrollTo({ top: 0 }));
+                // The attachments take their place above the body first.
+                await this.drawn();
+
+                if (token === this.messageToken && this.message) {
+                    this.message.partial = false;
+                }
             } catch (error) {
                 if (token === this.messageToken) {
                     this.toast(error.message, 'error');
@@ -785,11 +993,50 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
+        openedIndex() {
+            return this.messages.findIndex((message) => message.key === this.opened);
+        },
+
+        /** Which message of the folder is open, counted over all pages; 0 when it is not in the list. */
+        openedPosition() {
+            const index = this.openedIndex();
+
+            return index < 0 ? 0 : (this.page - 1) * this.limits.pageSize + index + 1;
+        },
+
+        canStep(direction) {
+            const index = this.openedIndex();
+
+            return index >= 0 && (Boolean(this.messages[index + direction])
+                || (!this.listLoading && (direction > 0 ? this.page < this.pages : this.page > 1)));
+        },
+
+        /** Opens the message after (1) or before (-1) the one that is open, over the edge of the page too. */
+        async stepMessage(direction) {
+            if (!this.canStep(direction)) {
+                return;
+            }
+
+            const opened = this.opened;
+            let target = this.messages[this.openedIndex() + direction];
+
+            if (!target) {
+                await this.goToPage(this.page + direction);
+                target = this.opened === opened ? this.messages.at(direction > 0 ? 0 : -1) : null;
+            }
+
+            if (target) {
+                this.openMessage(target);
+                this.$nextTick(() => document.querySelector('.message.active')?.scrollIntoView({ block: 'nearest' }));
+            }
+        },
+
         closeMessage() {
             this.messageToken++;
-            this.uid = null;
+            this.opened = null;
             this.message = null;
             this.messageLoading = false;
+            this.shownFrame = '';
             this.view = 'list';
             this.frameObserver?.disconnect();
             this.syncUrl();
@@ -798,6 +1045,11 @@ document.addEventListener('alpine:init', () => {
         frameUrl() {
             if (!this.message) {
                 return 'about:blank';
+            }
+
+            // Until then the frame is left as it is, out of sight.
+            if (this.message.bodyWaits) {
+                return this.shownFrame || 'about:blank';
             }
 
             const params = new URLSearchParams({ folder: this.message.folder, uid: String(this.message.uid) });
@@ -809,10 +1061,50 @@ document.addEventListener('alpine:init', () => {
         },
 
         /**
-         * Size the frame to its content, and take over mailto: links so they
-         * open here instead of in whatever the system has for mail.
+         * Resolves once the latest changes are on the page. Alpine shows an
+         * element in the frame after the change that calls for it, and with a
+         * timer in a tab that is not looked at, where no frames are drawn.
          */
-        frameLoaded(frame) {
+        async drawn() {
+            await this.$nextTick();
+            await new Promise((resolve) => (document.visibilityState === 'visible' ? window.requestAnimationFrame(resolve) : window.setTimeout(resolve)));
+        },
+
+        /** Whether the body of the open message is loaded, sized and to be seen. */
+        bodyShown() {
+            return Boolean(this.message) && !this.message.partial && this.shownFrame === this.frameUrl();
+        },
+
+        /**
+         * A frame is loaded once its pictures are, and the text is not to wait
+         * for a slow one: what is there after a moment is shown.
+         */
+        watchBody() {
+            window.clearInterval(this.bodyWatch);
+            this.bodyWatch = window.setInterval(() => {
+                const frame = this.$refs.frame;
+
+                if (!this.message || this.bodyShown()) {
+                    window.clearInterval(this.bodyWatch);
+                } else if (frame?.contentDocument?.readyState === 'interactive') {
+                    this.frameLoaded(frame);
+                }
+            }, 500);
+        },
+
+        /**
+         * Size the frame to its content, and take over mailto: links so they
+         * open here instead of in whatever the system has for mail. Only then
+         * is the body shown, with all that lies around it, so that nothing is
+         * seen to move.
+         */
+        async frameLoaded(frame) {
+            const url = this.frameUrl();
+
+            if (!this.message || this.message.bodyWaits) {
+                return;
+            }
+
             let doc = null;
 
             try {
@@ -821,15 +1113,28 @@ document.addEventListener('alpine:init', () => {
                 doc = null;
             }
 
+            // The browser's own page, when there was no answer at all.
             if (!doc || !doc.body) {
+                this.shownFrame = url;
                 return;
             }
 
+            // What was in the frame before, or is seen to already.
+            if (doc.URL !== new URL(url, document.baseURI).href || preparedBodies.has(doc)) {
+                return;
+            }
+
+            preparedBodies.add(doc);
+
             const meta = doc.querySelector('meta[name="mail-simply-blocked"]');
             this.blocked = meta ? parseInt(meta.content, 10) || 0 : 0;
+            this.frameHtml = doc.documentElement.dataset.body !== 'plain';
+            doc.documentElement.dataset.theme = document.documentElement.dataset.theme;
 
+            // Measured on the body: a document is never shorter than its frame,
+            // so a frame sized by it could grow but not shrink back.
             const resize = () => {
-                frame.style.height = Math.max(160, doc.documentElement.scrollHeight) + 'px';
+                frame.style.height = Math.ceil(Math.max(40, doc.body.getBoundingClientRect().height, doc.body.scrollHeight)) + 'px';
             };
 
             resize();
@@ -849,10 +1154,25 @@ document.addEventListener('alpine:init', () => {
                     this.composeMailto(link.getAttribute('href'));
                 }
             });
+
+            // Its letters may still change to their own font, and the lines with them.
+            await Promise.race([doc.fonts.ready, new Promise((resolve) => window.setTimeout(resolve, 500))]);
+            await this.drawn();
+
+            if (frame.contentDocument === doc) {
+                resize();
+                this.shownFrame = url;
+            }
         },
 
         allowRemote() {
             this.remoteAllowed = true;
+        },
+
+        isTrusted(sender) {
+            const address = (sender || '').toLowerCase();
+
+            return this.settings.trusted.some((trusted) => address === trusted || address.endsWith('@' + trusted.replace(/^@/, '')));
         },
 
         async trustSender() {
@@ -877,7 +1197,7 @@ document.addEventListener('alpine:init', () => {
 
         markUnread() {
             if (this.message) {
-                this.setFlag([this.message.uid], 'seen', false);
+                this.setFlag([this.message.key], 'seen', false);
                 this.closeMessage();
             }
         },
@@ -890,12 +1210,12 @@ document.addEventListener('alpine:init', () => {
                 return;
             }
 
-            this.moveUids([this.message.uid], destination);
+            this.moveKeys([this.message.key], destination);
         },
 
         deleteMessage() {
             if (this.message) {
-                this.deleteUids([this.message.uid]);
+                this.deleteKeys([this.message.key]);
             }
         },
 
@@ -979,8 +1299,20 @@ document.addEventListener('alpine:init', () => {
         },
 
         async compose(mode = 'new', message = null, preset = {}) {
-            if (this.composer && this.composer.dirty && !window.confirm(this.t('Discard the message you are writing?'))) {
-                return;
+            // The page stays in use beside the composer, so another message can
+            // be started from it: the one being written goes to Drafts first.
+            if (this.composer) {
+                if (mode === 'draft' && this.showsDraft(this.composer.draft)) {
+                    (this.composer.html ? this.$refs.editor : this.$refs.plainEditor)?.focus();
+                    return;
+                }
+
+                await this.closeComposer();
+                await this.$nextTick();
+
+                if (this.composer) {
+                    return;
+                }
             }
 
             this.stopAutosave();
@@ -1035,7 +1367,11 @@ document.addEventListener('alpine:init', () => {
                     }
                 } catch (error) {
                     this.toast(error.message, 'error');
-                    this.composer = null;
+
+                    if (this.composer === composer) {
+                        this.composer = null;
+                    }
+
                     return;
                 }
 
@@ -1212,11 +1548,31 @@ document.addEventListener('alpine:init', () => {
             this.touch();
         },
 
-        insertLink() {
-            const url = window.prompt(this.t('Link address'), 'https://');
+        /**
+         * The dialog takes the focus, and with it the place in the text the
+         * link is for, so that is put back first.
+         */
+        async insertLink() {
+            const editor = this.$refs.editor;
+            const selection = window.getSelection();
+            const range = selection.rangeCount && editor.contains(selection.anchorNode) ? selection.getRangeAt(0).cloneRange() : null;
+            const url = (await this.ask('', { title: this.t('Insert Link'), yes: this.t('Insert Link'), field: this.t('Link Address'), value: 'https://' }) || '').trim();
 
-            if (url && /^(https?:|mailto:)/i.test(url.trim())) {
-                this.format('createLink', url.trim());
+            if (!/^(https?:\/\/.|mailto:.)/i.test(url)) {
+                return;
+            }
+
+            editor.focus();
+
+            if (range) {
+                selection.removeAllRanges();
+                selection.addRange(range);
+            }
+
+            if (selection.isCollapsed) {
+                this.format('insertHTML', '<a href="' + escapeHtml(url) + '">' + escapeHtml(url) + '</a>');
+            } else {
+                this.format('createLink', url);
             }
         },
 
@@ -1248,11 +1604,11 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
-        togglePlainCompose() {
+        async togglePlainCompose() {
             const composer = this.composer;
 
             if (composer.html) {
-                if (this.$refs.editor.innerText.trim() !== '' && !window.confirm(this.t('Switching to plain text removes formatting and images. Continue?'))) {
+                if (this.$refs.editor.innerText.trim() !== '' && !await this.ask(this.t('Switching to plain text removes formatting and images. Continue?'), { yes: this.t('Continue') })) {
                     return;
                 }
 
@@ -1325,10 +1681,22 @@ document.addEventListener('alpine:init', () => {
             request.send(form);
         },
 
+        /**
+         * Files dragged in are attached. Anything else is left to the browser:
+         * text moved within the editor, or a message on its way to a folder.
+         */
+        dragFiles(event) {
+            if (event.dataTransfer?.types.includes('Files')) {
+                event.preventDefault();
+                this.composer.dragging = true;
+            }
+        },
+
         dropFiles(event) {
             this.composer.dragging = false;
 
             if (event.dataTransfer?.files?.length) {
+                event.preventDefault();
                 this.addFiles(event.dataTransfer.files);
             }
         },
@@ -1397,14 +1765,14 @@ document.addEventListener('alpine:init', () => {
                 return;
             }
 
-            if (composer.subject.trim() === '' && !window.confirm(this.t('Send this message without a subject?'))) {
+            if (composer.subject.trim() === '' && !await this.ask(this.t('Send this message without a subject?'), { yes: this.t('Send Anyway') })) {
                 return;
             }
 
             const body = composer.html ? this.$refs.editor.innerText : composer.text;
             const mentionsAttachment = /\b(attach(ed|ment)|enclosed|csatol|mellékel)/i.test(body.split(/\n>|\n-- \n/)[0]);
 
-            if (mentionsAttachment && !composer.attachments.length && !window.confirm(this.t('You mention an attachment, but nothing is attached. Send anyway?'))) {
+            if (mentionsAttachment && !composer.attachments.length && !await this.ask(this.t('You mention an attachment, but nothing is attached. Send anyway?'), { yes: this.t('Send Anyway') })) {
                 return;
             }
 
@@ -1421,19 +1789,24 @@ document.addEventListener('alpine:init', () => {
                     this.toast(this.t('Message sent, but no copy could be saved in Sent.'), 'error', this.problemsAction());
                 }
 
-                if (this.message && composer.source?.uid === this.message.uid) {
-                    this.message.flags[composer.source.mode === 'forward' ? 'forwarded' : 'answered'] = true;
-                }
+                if (composer.source) {
+                    const source = keyOf(composer.source.folder, composer.source.uid);
+                    const flag = composer.source.mode === 'forward' ? 'forwarded' : 'answered';
 
-                const listed = this.messages.find((item) => item.uid === composer.source?.uid);
-
-                if (listed) {
-                    listed.flags[composer.source.mode === 'forward' ? 'forwarded' : 'answered'] = true;
+                    for (const message of [this.message, ...this.messages]) {
+                        if (message?.key === source) {
+                            message.flags[flag] = true;
+                        }
+                    }
                 }
 
                 await this.refreshFolders();
 
-                if (['sent', 'drafts'].includes(this.currentFolder()?.role)) {
+                if (this.showsDraft(composer.draft)) {
+                    this.closeMessage();
+                }
+
+                if (this.listsDrafts() || this.currentFolder()?.role === 'sent') {
                     this.loadList(true);
                 }
             } catch (error) {
@@ -1466,13 +1839,19 @@ document.addEventListener('alpine:init', () => {
             composer.status = this.t('Saving…');
 
             try {
+                const replaced = composer.draft;
                 const draft = await this.api('draft', {}, this.payload());
                 composer.draft = draft;
                 composer.dirty = false;
                 composer.status = this.t('Draft saved at :time', { time: new Date().toLocaleTimeString(this.lang, { hour: '2-digit', minute: '2-digit' }) });
 
-                if (this.isDraftFolder()) {
+                if (this.listsDrafts()) {
                     this.loadList(true);
+                }
+
+                // Each save replaces the last: the reader shows the new one.
+                if (draft.uid && this.showsDraft(replaced)) {
+                    this.openMessage(draft);
                 }
 
                 this.refreshFolders();
@@ -1489,6 +1868,10 @@ document.addEventListener('alpine:init', () => {
             } finally {
                 composer.saving = false;
             }
+        },
+
+        showsDraft(draft) {
+            return Boolean(draft && this.message?.key === keyOf(draft.folder, draft.uid));
         },
 
         autosave() {
@@ -1509,15 +1892,30 @@ document.addEventListener('alpine:init', () => {
         async closeComposer() {
             const composer = this.composer;
 
-            if (!composer) {
+            if (!composer || composer.closing || composer.sending) {
+                return;
+            }
+
+            composer.closing = true;
+
+            // A save already on its way is waited for, not taken for a failed one.
+            while (composer.saving) {
+                await new Promise((resolve) => window.setTimeout(resolve, 100));
+            }
+
+            composer.closing = false;
+
+            if (this.composer !== composer) {
                 return;
             }
 
             if (composer.dirty && this.hasContent()) {
+                composer.closing = true;
                 const saved = await this.saveDraft(false);
+                composer.closing = false;
 
                 if (!saved) {
-                    if (!window.confirm(this.t('The draft could not be saved. Close anyway and lose it?'))) {
+                    if (!await this.ask(this.t('The draft could not be saved. Close anyway and lose it?'), { yes: this.t('Close Anyway'), danger: true })) {
                         return;
                     }
                 } else {
@@ -1536,7 +1934,7 @@ document.addEventListener('alpine:init', () => {
                 return;
             }
 
-            if ((composer.dirty || composer.draft) && this.hasContent() && !window.confirm(this.t('Discard this message?'))) {
+            if ((composer.dirty || composer.draft) && this.hasContent() && !await this.ask(this.t('Discard this message?'), { yes: this.t('Discard'), danger: true })) {
                 return;
             }
 
@@ -1553,11 +1951,11 @@ document.addEventListener('alpine:init', () => {
                 try {
                     await this.api('discard-draft', {}, { draft: composer.draft });
 
-                    if (this.isDraftFolder()) {
-                        if (this.message?.uid === composer.draft.uid) {
-                            this.closeMessage();
-                        }
+                    if (this.showsDraft(composer.draft)) {
+                        this.closeMessage();
+                    }
 
+                    if (this.listsDrafts()) {
                         this.loadList(true);
                     }
 
@@ -1598,7 +1996,7 @@ document.addEventListener('alpine:init', () => {
                 this.settingsForm = null;
 
                 if (languageChanged) {
-                    window.location.reload();
+                    await this.reloadIn(form.language);
                     return;
                 }
 
@@ -1606,6 +2004,33 @@ document.addEventListener('alpine:init', () => {
             } catch (error) {
                 form.saving = false;
                 this.toast(error.message, 'error');
+            }
+        },
+
+        async switchLanguage(language) {
+            if (language === this.lang) {
+                return;
+            }
+
+            try {
+                this.settings = await this.api('settings', {}, { language });
+                await this.reloadIn(language);
+            } catch (error) {
+                this.toast(error.message, 'error');
+            }
+        },
+
+        /**
+         * Load the page again in another language, or with none in the
+         * browser's own. The choice made on the sign-in page gives way to this
+         * one, and a message being written goes to Drafts first.
+         */
+        async reloadIn(language) {
+            document.cookie = 'lang=' + (language || '') + '; path=/; samesite=lax; max-age=' + (language ? 31536000 : 0);
+            await this.closeComposer();
+
+            if (!this.composer) {
+                window.location.reload();
             }
         },
 
@@ -1653,7 +2078,7 @@ document.addEventListener('alpine:init', () => {
             const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target?.isContentEditable;
 
             if (event.key === 'Escape') {
-                if (this.composer || this.settingsForm || this.folderDialog || this.problemsDialog) {
+                if (this.composer || this.settingsForm || this.folderDialog || this.problemsDialog || this.question) {
                     return;
                 }
 
@@ -1669,23 +2094,22 @@ document.addEventListener('alpine:init', () => {
                 return;
             }
 
-            if (typing || this.composer || this.settingsForm || this.folderDialog || this.problemsDialog || event.metaKey || event.ctrlKey || event.altKey) {
+            if (typing || this.composer || this.settingsForm || this.folderDialog || this.problemsDialog || this.question || event.metaKey || event.ctrlKey || event.altKey) {
                 return;
             }
 
-            const index = this.messages.findIndex((message) => message.uid === this.uid);
             const actions = {
                 c: () => this.compose(),
-                r: () => this.message && !this.isDraftFolder() && this.compose('reply', this.message),
-                a: () => this.message && !this.isDraftFolder() && this.compose('replyAll', this.message),
-                f: () => this.message && !this.isDraftFolder() && this.compose('forward', this.message),
+                r: () => this.message && !this.isDraft(this.message) && this.compose('reply', this.message),
+                a: () => this.message && !this.isDraft(this.message) && this.compose('replyAll', this.message),
+                f: () => this.message && !this.isDraft(this.message) && this.compose('forward', this.message),
                 s: () => this.message && this.toggleFlag(this.message),
                 u: () => this.message && this.closeMessage(),
                 '/': () => this.$refs.search?.focus(),
                 '#': () => this.message && this.deleteMessage(),
                 Delete: () => this.message ? this.deleteMessage() : (this.selected.length && this.deleteSelected()),
-                j: () => this.messages[index + 1] && this.openMessage(this.messages[index + 1].uid),
-                k: () => index > 0 && this.openMessage(this.messages[index - 1].uid),
+                j: () => this.openedIndex() < 0 ? this.messages[0] && this.openMessage(this.messages[0]) : this.stepMessage(1),
+                k: () => this.stepMessage(-1),
             };
 
             const action = actions[event.key];
@@ -1713,13 +2137,6 @@ document.addEventListener('alpine:init', () => {
         },
 
         // ---- Formatting ----
-
-        initials(text) {
-            const name = String(text || '').replace(/@.*$/, '').replace(/[^\p{L}\p{N}\s._-]/gu, ' ').trim();
-            const parts = name.split(/[\s._-]+/).filter(Boolean);
-
-            return ((parts[0]?.[0] || '?') + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
-        },
 
         shortDate(iso) {
             if (!iso) {

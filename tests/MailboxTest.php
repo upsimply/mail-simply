@@ -158,6 +158,34 @@ final class MailboxTest extends TestCase
         self::assertSame(0, $mailbox->messages('Trash', 1, 50)['total']);
     }
 
+    public function testStarredMessagesAreListedFromEveryFolderButTrashAndJunk(): void
+    {
+        $mailbox = $this->mailbox();
+        $mail = static fn (string $subject, int $day): string => self::raw("Subject: {$subject}\nDate: {$day} Sep 2026 10:00:00 +0000\n\nx\n");
+        $folder = $mailbox->createFolder('2026', null);
+
+        $mailbox->append('INBOX', $mail('Oldest', 1), ['\\Flagged']);
+        $mailbox->append('INBOX', $mail('Plain', 2), []);
+        $mailbox->append($folder, $mail('Middle', 3), ['\\Flagged', '\\Seen']);
+        $mailbox->append('Sent', $mail('Newest', 4), ['\\Flagged', '\\Seen']);
+        $mailbox->append('Trash', $mail('Thrown away', 5), ['\\Flagged']);
+        $mailbox->append('Junk', $mail('Junk', 6), ['\\Flagged']);
+
+        // As the next request sees it: the folders are listed once for each.
+        $next = static fn (): Mailbox => new Mailbox($mailbox->imap(), self::ALICE);
+        $starred = $next()->starred(1, 50);
+        self::assertSame(3, $starred['total']);
+        self::assertSame(['Newest', 'Middle', 'Oldest'], array_column($starred['messages'], 'subject'), 'Newest first, whatever the folder.');
+        self::assertSame(['Sent', $folder, 'INBOX'], array_column($starred['messages'], 'folder'), 'Each says where it is.');
+
+        $second = $next()->starred(2, 2);
+        self::assertSame([3, 2, 2], [$second['total'], $second['page'], $second['pages']]);
+        self::assertSame(['Oldest'], array_column($second['messages'], 'subject'));
+
+        self::assertSame(['Oldest'], array_column($next()->starred(1, 50, ['unread' => true])['messages'], 'subject'));
+        self::assertSame(['Middle'], array_column($next()->starred(1, 50, ['query' => 'Middle'])['messages'], 'subject'));
+    }
+
     public function testFoldersAreCreatedRenamedAndDeleted(): void
     {
         $mailbox = $this->mailbox();

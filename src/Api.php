@@ -17,7 +17,7 @@ use Throwable;
  */
 final class Api
 {
-    private const array READS = ['session', 'folders', 'messages', 'message', 'compose', 'contacts', 'poll', 'problems'];
+    private const array READS = ['session', 'folders', 'messages', 'starred', 'message', 'compose', 'contacts', 'poll', 'problems'];
 
     /**
      * Reads the interface makes on its own, on a timer, rather than because
@@ -169,6 +169,13 @@ final class Api
                     'flagged' => ($query['flagged'] ?? '') === '1',
                 ]);
 
+            case 'starred':
+                return $mailbox->starred((int) ($query['page'] ?? 1), max(10, min(200, $this->config->int('limits.page_size'))), [
+                    'query' => (string) ($query['q'] ?? ''),
+                    'body' => ($query['body'] ?? '') === '1',
+                    'unread' => ($query['unread'] ?? '') === '1',
+                ]);
+
             case 'message':
                 $message = $mailbox->message($folder, (int) ($query['uid'] ?? 0));
                 $sender = $message['from'][0]['email'] ?? '';
@@ -258,11 +265,12 @@ final class Api
     }
 
     /**
-     * The language the mailbox reads in: its own choice, then the browser's.
+     * The language the mailbox reads in: its own choice, then the one picked on
+     * the sign-in page, then the browser's.
      */
     private function lang(Preferences $preferences): Lang
     {
-        return new Lang(Lang::negotiate($preferences->language(), $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null, $this->config->string('language')));
+        return new Lang(Lang::negotiate($preferences->language() ?? Http::pickedLanguage(), $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null, $this->config->string('language')));
     }
 
     /**

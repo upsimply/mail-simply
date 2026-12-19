@@ -7,7 +7,7 @@
  */
 
 return [
-    'title' => 'Mail Simply',
+    'title' => 'upsimply mail',
 
     // Linked from the sign-in page and the account menu.
     'panel_url' => null,

@@ -34,7 +34,7 @@ header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: no-referrer');
 header('Cache-Control: private, no-store');
-header("Content-Security-Policy: sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox; default-src 'none'; img-src {$images}; style-src 'unsafe-inline'; font-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'");
+header("Content-Security-Policy: sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox; default-src 'none'; img-src {$images}; style-src 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'");
 
 if ($grant === null) {
     Http::textError(new UserError('Your session has ended. Sign in again.', 401), $lang);
@@ -57,23 +57,34 @@ try {
 
 header('Content-Type: text/html; charset=utf-8');
 ?><!doctype html>
-<html lang="<?= htmlspecialchars($lang->code, ENT_QUOTES) ?>">
+<html lang="<?= htmlspecialchars($lang->code, ENT_QUOTES) ?>" data-body="<?= $body['plain'] ? 'plain' : 'html' ?>"<?= Http::theme() === null ? '' : ' data-theme="'.Http::theme().'"' ?>>
 <head>
 <meta charset="utf-8">
 <meta name="mail-simply-blocked" content="<?= (int) $body['blocked'] ?>">
 <meta name="color-scheme" content="light">
 <style>
-    html { background: #fff; color: #1d2527; }
-    body { margin: 0; padding: 16px 20px 24px; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow-wrap: anywhere; }
+    @font-face { font-family: "Inter"; font-weight: 400; src: url("assets/fonts/inter-v20-latin_latin-ext-400.woff2") format("woff2"); }
+    @font-face { font-family: "Inter"; font-weight: 600; src: url("assets/fonts/inter-v20-latin_latin-ext-600.woff2") format("woff2"); }
+    html { color: #1d1f33; }
+    html[data-body="html"] { background: #fff; }
+    body { display: flow-root; margin: 0; font: 16px/1.6 "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow-wrap: anywhere; }
     img { max-width: 100%; height: auto; }
     table { max-width: 100%; }
     pre { white-space: pre-wrap; }
-    blockquote { margin: 0 0 0 4px; padding-left: 12px; border-left: 3px solid #c9d4d6; color: #4b5b5e; }
+    blockquote { margin: 0 0 0 2px; padding-left: 16px; border-left: 2px solid #d5d8e0; color: #64667a; }
     .plain { white-space: pre-wrap; }
     .plain blockquote { margin: 0; }
-    hr.part { border: 0; border-top: 1px dashed #c9d4d6; margin: 20px 0; }
-    a { color: #0d6b63; }
+    .empty { color: #64667a; }
+    hr.part { border: 0; border-top: 1px solid #e2e4eb; margin: 24px 0; }
+    a { color: #1f9a03; text-underline-offset: 2px; }
+    /* Selected text is marked as in the rest of the client. */
+    ::selection { background: #b7ed03; color: #020313; }
+    /* Plain text follows the theme; HTML mail is written for a white page. */
+    html[data-theme="dark"][data-body="plain"] { color-scheme: dark; color: #c3c5d4; }
+    html[data-theme="dark"][data-body="plain"] a { color: #55d42f; }
+    html[data-theme="dark"][data-body="plain"] blockquote { border-color: #2b2e49; color: #9193a8; }
+    html[data-theme="dark"][data-body="plain"] hr.part { border-color: #22243a; }
 </style>
 </head>
-<body><?= $body['html'] === '' ? '<p style="color:#6b7b7e">'.htmlspecialchars($lang->get('This message has no text.'), ENT_QUOTES).'</p>' : $body['html'] ?></body>
+<body><?= $body['html'] === '' ? '<p class="empty">'.htmlspecialchars($lang->get('This message has no text.'), ENT_QUOTES).'</p>' : $body['html'] ?></body>
 </html>

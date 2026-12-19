@@ -252,24 +252,90 @@ final class Mailbox
         $total = count($uids);
         $pages = max(1, (int) ceil($total / $size));
         $page = min(max(1, $page), $pages);
-        $slice = array_slice($uids, ($page - 1) * $size, $size);
+        $messages = $this->summaries($folder, array_slice($uids, ($page - 1) * $size, $size));
 
+        return ['total' => $total, 'page' => $page, 'pages' => $pages, 'messages' => array_values($messages)];
+    }
+
+    /**
+     * One page of the starred messages of every folder but the trash and the
+     * junk folder, newest first. IMAP searches one folder at a time, so each
+     * is asked for its newest and the page is cut from them together.
+     *
+     * @param  array{query?: string, body?: bool, unread?: bool}  $filter
+     * @return array{total: int, page: int, pages: int, messages: list<array<string, mixed>>}
+     */
+    public function starred(int $page, int $size, array $filter = []): array
+    {
+        [$criteria, $utf8] = $this->criteria(['flagged' => true] + $filter);
+        $found = [];
+
+        foreach ($this->folders() as $folder) {
+            if (! $folder['selectable'] || $folder['total'] === 0 || in_array($folder['role'], ['trash', 'junk'], true)) {
+                continue;
+            }
+
+            try {
+                $this->imap->select($folder['id']);
+                $found[$folder['id']] = $this->imap->sortedUids($criteria, $utf8);
+            } catch (CommandFailed) {
+                // A folder that vanished since it was listed.
+            }
+        }
+
+        $total = array_sum(array_map(count(...), $found));
+        $pages = max(1, (int) ceil($total / $size));
+        $page = min(max(1, $page), $pages);
+        $dated = [];
+
+        foreach (array_filter($found) as $folder => $uids) {
+            $folder = (string) $folder;
+            $this->imap->select($folder);
+
+            foreach ($this->imap->fetch(array_slice($uids, 0, $page * $size), '(UID INTERNALDATE ENVELOPE)') as $uid => $data) {
+                $dated[] = ['folder' => $folder, 'uid' => $uid, 'time' => (int) strtotime((string) self::sent($data))];
+            }
+        }
+
+        usort($dated, static fn (array $a, array $b): int => [$b['time'], $b['uid']] <=> [$a['time'], $a['uid']]);
+        $slice = array_slice($dated, ($page - 1) * $size, $size);
+        $summaries = [];
+
+        foreach (array_unique(array_column($slice, 'folder')) as $folder) {
+            $this->imap->select($folder);
+            $summaries[$folder] = $this->summaries($folder, array_column(array_filter($slice, static fn (array $entry): bool => $entry['folder'] === $folder), 'uid'));
+        }
+
+        $messages = array_map(static fn (array $entry): ?array => $summaries[$entry['folder']][$entry['uid']] ?? null, $slice);
+
+        return ['total' => $total, 'page' => $page, 'pages' => $pages, 'messages' => array_values(array_filter($messages))];
+    }
+
+    /**
+     * What the list shows of messages in the folder selected, keyed by UID, in
+     * the order asked for.
+     *
+     * @param  list<int>  $uids
+     * @return array<int, array<string, mixed>>
+     */
+    private function summaries(string $folder, array $uids): array
+    {
         $items = 'FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE';
 
         if ($this->imap->has('PREVIEW')) {
             $items .= ' PREVIEW';
         }
 
-        $fetched = $this->imap->fetch($slice, '(UID '.$items.')');
-        $messages = [];
+        $fetched = $this->imap->fetch($uids, '(UID '.$items.')');
+        $summaries = [];
 
-        foreach ($slice as $uid) {
+        foreach ($uids as $uid) {
             if (isset($fetched[$uid])) {
-                $messages[] = $this->summary($fetched[$uid]);
+                $summaries[$uid] = ['folder' => $folder, ...$this->summary($fetched[$uid])];
             }
         }
 
-        return ['total' => $total, 'page' => $page, 'pages' => $pages, 'messages' => $messages];
+        return $summaries;
     }
 
     /**
@@ -746,7 +812,7 @@ final class Mailbox
             'subject' => Header::decode(is_string($envelope[1] ?? null) ? $envelope[1] : ''),
             'from' => Address::fromEnvelope($envelope[2] ?? null),
             'to' => Address::fromEnvelope($envelope[5] ?? null),
-            'date' => self::date(is_string($envelope[0] ?? null) ? $envelope[0] : null, (string) ($data['INTERNALDATE'] ?? '')),
+            'date' => self::sent($data),
             'size' => (int) ($data['RFC822.SIZE'] ?? 0),
             'flags' => self::flags($data['FLAGS'] ?? []),
             'attachments' => Layout::hasAttachments($structure),
@@ -909,6 +975,16 @@ final class Mailbox
             'forwarded' => in_array('$forwarded', $flags, true),
             'draft' => in_array('\\draft', $flags, true),
         ];
+    }
+
+    /**
+     * When a message was sent, from its fetched envelope.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private static function sent(array $data): ?string
+    {
+        return self::date(is_string($data['ENVELOPE'][0] ?? null) ? $data['ENVELOPE'][0] : null, (string) ($data['INTERNALDATE'] ?? ''));
     }
 
     /**

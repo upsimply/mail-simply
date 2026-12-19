@@ -7,6 +7,7 @@ namespace MailSimply\Tests;
 use MailSimply\Api;
 use MailSimply\Config;
 use MailSimply\Env;
+use MailSimply\Http;
 use MailSimply\Lang;
 use MailSimply\Log;
 use MailSimply\MailSimply;
@@ -293,7 +294,59 @@ final class UnitTest extends TestCase
         self::assertNotContains(base64_encode("alice@example.test\0webmail@example.test\0master-secret"), $transcript);
     }
 
-    public function testTheSignInPageShowsTheVersionAndVersionsItsAssets(): void
+    public function testTheSignInPageNamesTheAppAndVersionsItsAssets(): void
+    {
+        [$page] = $this->signInPages(['/' => '']);
+
+        self::assertNotContains('Warning', $page);
+        self::assertContains('<title>Sign In - upsimply mail</title>', $page);
+        self::assertNotContains(MailSimply::version(), $page, 'The version is told in the settings only.');
+        self::assertContains('assets/app.css?v='.MailSimply::VERSION, $page, 'A release busts the browser cache of the last one.');
+    }
+
+    public function testTheSignInPageKeepsTheLanguagePickedAndIsLightInEitherTheme(): void
+    {
+        [$switched, $plain, $chosen, $forged] = $this->signInPages([
+            '/?lang=hu&user=anna%40example.test' => '',
+            '/' => '',
+            '/#chosen' => 'lang=hu; theme=dark',
+            '/#forged' => 'lang=../hu; theme="><script>',
+        ]);
+
+        self::assertContains('Set-Cookie: lang=hu;', $switched);
+        self::assertContains('Location: ./?user=anna%40example.test', $switched, 'The address typed so far comes along.');
+        self::assertContains('<html lang="en" data-theme="light">', $plain);
+        self::assertContains('<html lang="hu" data-theme="light">', $chosen, 'The theme picked in the app is for the app.');
+        self::assertContains('<html lang="en" data-theme="light">', $forged, 'Only a language that exists is taken from a cookie.');
+        self::assertNotContains('<script>', $forged);
+    }
+
+    public function testOnlyAThemeThatExistsIsTakenFromTheCookie(): void
+    {
+        $kept = $_COOKIE;
+
+        try {
+            $_COOKIE = ['theme' => 'dark'];
+            self::assertSame('dark', Http::theme());
+
+            $_COOKIE = ['theme' => '"><script>'];
+            self::assertSame(null, Http::theme());
+
+            $_COOKIE = [];
+            self::assertSame(null, Http::theme(), 'With nothing picked the browser settles the theme.');
+        } finally {
+            $_COOKIE = $kept;
+        }
+    }
+
+    /**
+     * The sign-in page as a server of its own answers it: headers and body,
+     * one for each path, asked for with the cookies given.
+     *
+     * @param  array<string, string>  $requests
+     * @return list<string>
+     */
+    private function signInPages(array $requests): array
     {
         $home = $this->tempDir();
         mkdir($home.'/storage/sessions', 0700, true);
@@ -305,21 +358,26 @@ final class UnitTest extends TestCase
             null,
             ['MAIL_SIMPLY_HOME' => $home, 'MAIL_SIMPLY_SESSION_SECURE' => 'false', 'MAIL_SIMPLY_LOG' => '/dev/null'],
         );
+        $pages = [];
 
         try {
-            for ($i = 0, $page = false; $i < 50 && $page === false; $i++) {
-                usleep(100000);
-                $page = @file_get_contents('http://127.0.0.1:'.$port.'/');
+            foreach ($requests as $path => $cookies) {
+                $context = stream_context_create(['http' => ['follow_location' => 0, 'header' => $cookies === '' ? '' : 'Cookie: '.$cookies]]);
+
+                for ($i = 0, $page = false; $i < 50 && $page === false; $i++) {
+                    usleep($i === 0 && $pages !== [] ? 0 : 100000);
+                    $page = @file_get_contents('http://127.0.0.1:'.$port.strstr($path.'#', '#', true), false, $context);
+                }
+
+                self::assertTrue(is_string($page), 'The sign-in page did not load.');
+                $pages[] = implode("\n", http_get_last_response_headers() ?? [])."\n".$page;
             }
         } finally {
             proc_terminate($server);
             proc_close($server);
         }
 
-        self::assertTrue(is_string($page), 'The sign-in page did not load.');
-        self::assertNotContains('Warning', $page);
-        self::assertContains('Mail Simply v'.MailSimply::VERSION, $page);
-        self::assertContains('assets/app.css?v='.MailSimply::VERSION, $page, 'A release busts the browser cache of the last one.');
+        return $pages;
     }
 
     public function testProblemsAreKeptPerMailboxNewestFirstInTheReadersLanguage(): void
