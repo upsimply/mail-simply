@@ -75,6 +75,31 @@ final class MailboxTest extends TestCase
         self::assertThrows(UserError::class, static fn () => Mailbox::open($config, $grant), 'did not accept');
     }
 
+    /**
+     * Named before signing in, and never a reason the sign-in fails: neither
+     * for an address the server may not believe nor for something that is no
+     * address at all.
+     */
+    public function testTheClientAddressIsNamedToTheServerBeforeSigningIn(): void
+    {
+        $options = Mailbox::serverOptions($this->config(), 'imap');
+
+        foreach (['203.0.113.7', '2001:db8::7', 'not an address', ''] as $client) {
+            $imap = Client::connect($options);
+            $imap->identify($client);
+            $imap->authenticate(self::ALICE, self::ALICE_PASSWORD);
+            $imap->logout();
+        }
+
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.8';
+
+        try {
+            self::assertTrue($this->mailbox()->folders() !== [], 'A sign-on session still opens the mailbox.');
+        } finally {
+            unset($_SERVER['REMOTE_ADDR']);
+        }
+    }
+
     public function testAMessageIsListedReadAndRendered(): void
     {
         $mailbox = $this->mailbox();

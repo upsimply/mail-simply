@@ -63,6 +63,8 @@ final class Mailbox
         $imap = Client::connect(self::serverOptions($config, 'imap'));
 
         try {
+            $imap->identify($config->bool('imap.forward_client') ? (string) ($_SERVER['REMOTE_ADDR'] ?? '') : '');
+
             if ($grant['master']) {
                 $imap->authenticate($config->string('master.user'), $config->string('master.password'), $grant['address']);
             } else {

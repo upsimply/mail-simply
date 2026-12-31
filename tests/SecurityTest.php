@@ -100,6 +100,44 @@ final class SecurityTest extends TestCase
     }
 
     /**
+     * Checked and counted as one step, before the mail server is asked: a
+     * burst of guesses sent together would otherwise all pass a check that
+     * none of them had failed yet.
+     */
+    public function testASignInClaimsItsAttemptBeforeTheMailServerIsAsked(): void
+    {
+        $dir = $this->tempDir().'/throttle';
+        $throttle = new LoginThrottle($dir, 3, 5);
+
+        // Three guesses in flight at once: none has failed, all are counted.
+        self::assertTrue($throttle->attempt('Info@Example.com', '203.0.113.7'));
+        self::assertTrue($throttle->attempt('info@example.com', '203.0.113.7'));
+        self::assertTrue($throttle->attempt('info@example.com', '203.0.113.7'));
+        self::assertTrue(! $throttle->attempt('info@example.com', '198.51.100.1'), 'The fourth is refused, whatever the client.');
+
+        // An attempt the mail server could not answer is given back.
+        $throttle->withdraw('info@example.com', '203.0.113.7');
+        self::assertTrue($throttle->attempt('info@example.com', '203.0.113.7'));
+
+        // A sign-in that works clears the address and returns its claim on
+        // the client: an office behind one address is not locked out by
+        // people signing in.
+        $shared = new LoginThrottle($dir.'-shared', 3, 2);
+
+        for ($i = 0; $i < 6; $i++) {
+            self::assertTrue($shared->attempt("user{$i}@example.com", '203.0.113.9'));
+            $shared->succeeded("user{$i}@example.com", '203.0.113.9');
+        }
+
+        // Refused by the client's limit, the address is not charged for it.
+        $client = new LoginThrottle($dir.'-client', 3, 1);
+        self::assertTrue($client->attempt('a@example.com', '203.0.113.7'));
+        self::assertTrue(! $client->attempt('b@example.com', '203.0.113.7'));
+        self::assertTrue(! $client->blocked('b@example.com', '198.51.100.1'));
+        self::assertSame('', (string) file_get_contents($dir.'-client/address-'.hash('sha256', 'b@example.com')));
+    }
+
+    /**
      * The sign-on link is reachable by anyone, and every redemption is a
      * request the panel only answers this host so often. Where binding is
      * required, a browser without a proof cannot succeed, so the panel is not
@@ -130,6 +168,31 @@ final class SecurityTest extends TestCase
         self::assertTrue($throttle->blocked('', '203.0.113.7'));
         self::assertTrue(! $throttle->blocked('', '198.51.100.1'));
         self::assertSame(1, count(glob($dir.'/*') ?: []), 'Nothing is counted against an address.');
+    }
+
+    /**
+     * Nothing tells webmail when the panel takes a user's access away, so a
+     * session the panel opened can be given a shorter life than one opened
+     * with the mailbox's own password.
+     */
+    public function testASignOnSessionCanBeGivenAShorterLife(): void
+    {
+        $dir = $this->tempDir();
+        $config = Config::fromArray($dir, [
+            'session' => ['save_path' => $dir, 'secure' => false, 'lifetime' => 43200, 'sso_lifetime' => 3600],
+        ]);
+
+        $session = new Session($config);
+        $session->signIn('alice@example.test', 'Alice', 'secret');
+        $_SESSION['created_at'] = time() - 7200;
+        self::assertTrue($session->grant() !== null, 'A password session keeps the full lifetime.');
+
+        $session->signIn('alice@example.test', 'Alice', null);
+        $_SESSION['created_at'] = time() - 1800;
+        self::assertTrue($session->grant() !== null);
+
+        $_SESSION['created_at'] = time() - 7200;
+        self::assertTrue($session->grant() === null, 'A sign-on session ends at its own, shorter lifetime.');
     }
 
     /**

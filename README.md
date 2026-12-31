@@ -71,15 +71,16 @@ The settings that matter:
 | `MAIL_SIMPLY_IMAP_HOST`, `_PORT`, `_ENCRYPTION` | The IMAP server. Encryption is `ssl`, `starttls` or `none`. |
 | `MAIL_SIMPLY_SMTP_HOST`, `_PORT`, `_ENCRYPTION` | The submission server mail is sent through. |
 | `MAIL_SIMPLY_IMAP_VERIFY`, `MAIL_SIMPLY_IMAP_CA` (and `SMTP_`) | Certificate checks. Keep verification on; give a CA file for a private certificate. |
+| `MAIL_SIMPLY_IMAP_FORWARD_CLIENT` | Name the browser's address to the IMAP server before signing in. Default `true`. See "The client's address" below. |
 | `MAIL_SIMPLY_SSO_URL`, `MAIL_SIMPLY_SSO_SECRET` | Where sign-on tokens are redeemed, and the secret that proves it is us asking. |
 | `MAIL_SIMPLY_SSO_ISSUE_URL` | The panel page `sso.php?start` sends the browser to, for a token bound to it. See below. |
 | `MAIL_SIMPLY_SSO_REQUIRE_BINDING` | `true` refuses tokens that are not bound to a browser. Default `false`. |
 | `MAIL_SIMPLY_MASTER_USER`, `MAIL_SIMPLY_MASTER_PASSWORD` | The Dovecot master user sign-on sessions authenticate as. |
 | `MAIL_SIMPLY_LOGIN_FORM` | The password form. `false` where the panel is the only way in. |
-| `MAIL_SIMPLY_LOGIN_MAX_ATTEMPTS`, `_PER_CLIENT` | Failed sign-ins allowed in 15 minutes, per address (default 5) and per client address (default 30), before the form refuses. `0` turns a limit off. |
+| `MAIL_SIMPLY_LOGIN_MAX_ATTEMPTS`, `_PER_CLIENT` | Failed sign-ins allowed in 15 minutes, per address (default 5) and per client address (default 30), before the form refuses. An attempt is counted before the mail server is asked and given back when the sign-in works, so guesses sent side by side are held to the same limit. `0` turns a limit off. |
 | `MAIL_SIMPLY_SESSION_SECURE` | Keep `true` in production; `false` only for local HTTP. |
 | `MAIL_SIMPLY_MAX_ATTACHMENTS` | Bytes of attachments one message may carry. Default 25 MB. |
-| `MAIL_SIMPLY_LOG` | Where failures, and every message sent, are logged. Default `storage/logs/mail-simply.log`; `stderr` for a container's log. |
+| `MAIL_SIMPLY_LOG` | Where failures, and every message sent, are logged. Default `storage/logs/mail-simply.log`; `stderr` for a container's log. A log file past 10 MB is set aside as `<file>.1`, replacing the one set aside before it. |
 | `MAIL_SIMPLY_LANGUAGE` | `en` or `hu`, when neither the user nor the browser asks for one. |
 
 See [`.env.example`](.env.example) for all of them.
@@ -126,6 +127,24 @@ passdb master {
 
 The master user's credentials are used for sign-on sessions only. The password form always checks the password it is given against the mailbox.
 
+The master user opens every mailbox, so let it sign in from the webmail host and nowhere else. In the master users file that is an extra field on its line:
+
+```
+webmail@example.com:{BLF-CRYPT}$2y$...::::::allow_real_nets=127.0.0.1/32
+```
+
+Use `allow_real_nets`, not `allow_nets`: once Dovecot believes the client address the webmail names (below), `allow_nets` is checked against the customer's address and would refuse every sign-on.
+
+### The client's address
+
+Every connection to the mail server comes from the webmail host, so to Dovecot all webmail users are one client: its log says nothing about who signed in from where, and anything it limits per address limits everyone at once. Before signing in, Mail Simply names the browser's address with IMAP `ID` (`x-originating-ip`). Dovecot believes it only from hosts it is told to trust, and ignores it from anyone else:
+
+```
+login_trusted_networks = 127.0.0.1/32
+```
+
+List the webmail host there and nothing wider: a trusted host can claim any address. The address named is `REMOTE_ADDR`, so behind a reverse proxy the web server has to restore the real one first (nginx `set_real_ip_from` and `real_ip_header`), or every sign-in is named after the proxy. `MAIL_SIMPLY_IMAP_FORWARD_CLIENT=false` stops it being sent.
+
 ### With a password
 
 The sign-in page asks for the address and password, and checks them against the IMAP server. `index.php?user=info@example.com` fills the address in. The password is kept for the session, encrypted, under a key that lives only in a cookie of its own.
@@ -141,7 +160,7 @@ After 5 failed sign-ins for one address, or 30 from one client address, within 1
 - Sign-on tokens are redeemed server to server with a shared secret, never trusted from the URL alone, and only sign in the browser they were minted for. Each redemption is a request to the panel, so a client whose tokens keep failing is refused after `MAIL_SIMPLY_LOGIN_MAX_ATTEMPTS_PER_CLIENT` of them in 15 minutes, and with `MAIL_SIMPLY_SSO_REQUIRE_BINDING` a browser without a proof is refused without asking the panel at all.
 - Over HTTPS the session cookies carry the `__Host-` prefix and no domain, so a site on a sibling subdomain (a customer's, on a shared server) cannot plant a session in the user's browser.
 - A message quoted into the editor, which is part of the page rather than a frame, stays inside the editor: it cannot be laid over the interface. Pages are sent with `Referrer-Policy: no-referrer`, so the token URL does not leak to other sites.
-- Every change needs the session's CSRF token. Sessions end after `MAIL_SIMPLY_SESSION_IDLE_TIMEOUT` seconds of inactivity, or after `MAIL_SIMPLY_SESSION_LIFETIME` seconds regardless. The interface's own background checks for new mail are not activity: a tab left open still times out.
+- Every change needs the session's CSRF token. Sessions end after `MAIL_SIMPLY_SESSION_IDLE_TIMEOUT` seconds of inactivity, or after `MAIL_SIMPLY_SESSION_LIFETIME` seconds regardless. `MAIL_SIMPLY_SESSION_SSO_LIFETIME` gives sessions opened by the panel a shorter lifetime: nothing tells webmail when the panel takes a user's access away, so this is how long such a session can outlast it. The interface's own background checks for new mail are not activity: a tab left open still times out.
 - A password session's password is encrypted in the session file under a key held only in a cookie; the file alone gives nothing away.
 - Uploads belong to the session that made them, in a directory named after a random key in the session, and are deleted once sent, or after a day.
 - Settings and collected addresses are kept in `storage/users`, one file per mailbox, named after a hash of the address.

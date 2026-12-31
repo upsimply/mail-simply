@@ -98,6 +98,19 @@ final class HtmlTest extends TestCase
         }
     }
 
+    /**
+     * A browser reads a url( that is never closed to the end of the value, so
+     * leaving it alone because it has no closing bracket lets it load.
+     */
+    public function testAnUnclosedCssUrlIsStillAUrl(): void
+    {
+        foreach (['<p style="background:url(https://track.example/bg.png">Hi</p>', '<p style="background:url(\'https://track.example/bg.png">Hi</p>', '<style>p { background: url(https://track.example/bg.png</style><p>Hi</p>'] as $html) {
+            $blocked = (new Sanitizer(false))->clean($html);
+            self::assertNotContains('track.example', $blocked['html'], "Came out of: {$html}");
+            self::assertSame(1, $blocked['blocked']);
+        }
+    }
+
     public function testRemoteContentIsBlockedAndCounted(): void
     {
         $html = '<p style="background:url(https://track.example/bg.png)">Hi <img src="https://track.example/px.gif" alt="Logo"><img src="//cdn.example/x.png"></p><table background="http://x.example/t.png"><tr><td>x</td></tr></table>';

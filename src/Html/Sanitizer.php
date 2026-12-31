@@ -332,7 +332,9 @@ final class Sanitizer
         // check below; mail has no use for it.
         $css = (string) preg_replace('/(-webkit-)?image-set\s*\((?:[^()]|\([^()]*\))*\)/i', 'none', $css);
 
-        return (string) preg_replace_callback('/url\(\s*([\'"]?)(.*?)\1\s*\)/is', function (array $match): string {
+        // A url( that is never closed is still a URL to a browser, which reads
+        // it to the end of the value; so does this.
+        return (string) preg_replace_callback('/url\(\s*([\'"]?)(.*?)(?:\1\s*\)|$)/is', function (array $match): string {
             $url = $this->image($match[2]);
 
             return $url === null ? 'none' : 'url("'.str_replace(['"', "\n", "\r"], ['%22', '', ''], $url).'")';

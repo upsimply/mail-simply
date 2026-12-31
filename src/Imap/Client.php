@@ -65,6 +65,37 @@ final class Client
     }
 
     /**
+     * Tell the server which client this connection is made for (RFC 2971 ID,
+     * with the x-originating-ip field Dovecot reads). Every connection comes
+     * from the webmail host, so without it the server's log, and whatever
+     * limits it keeps per address, see one client. Dovecot only believes it
+     * from a host in its login_trusted_networks; anywhere else it is ignored.
+     *
+     * Sent before signing in, which is when the server decides whom the
+     * login is counted against.
+     */
+    public function identify(string $clientAddress): void
+    {
+        if (filter_var($clientAddress, FILTER_VALIDATE_IP) === false) {
+            return;
+        }
+
+        if ($this->capabilities === []) {
+            $this->capability();
+        }
+
+        if (! $this->has('ID')) {
+            return;
+        }
+
+        try {
+            $this->command('ID', ['("x-originating-ip" "'.$clientAddress.'")']);
+        } catch (CommandFailed) {
+            // A courtesy to the server; never a reason not to sign in.
+        }
+    }
+
+    /**
      * Sign in. With an authorisation identity the given user and password are
      * a master user's, authenticating on that mailbox's behalf over SASL PLAIN.
      */

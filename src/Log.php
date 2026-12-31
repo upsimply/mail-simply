@@ -21,6 +21,13 @@ use Throwable;
  */
 final class Log
 {
+    /**
+     * The size past which the log is set aside as <path>.1, replacing the one
+     * set aside before it: every message sent is a line, and nothing else
+     * would ever stop the file growing.
+     */
+    private const int MAX_BYTES = 10485760;
+
     private static ?string $path = null;
 
     /**
@@ -104,6 +111,12 @@ final class Log
 
         if (! is_dir($dir) && ! @mkdir($dir, 0700, true) && ! is_dir($dir)) {
             return false;
+        }
+
+        clearstatcache(true, $path);
+
+        if ((int) @filesize($path) > self::MAX_BYTES) {
+            @rename($path, $path.'.1');
         }
 
         return @file_put_contents($path, $line."\n", FILE_APPEND | LOCK_EX) !== false;

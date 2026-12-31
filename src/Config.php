@@ -109,6 +109,11 @@ final class Config
                 // Dovecot answers a failed login only after a delay, which
                 // grows with repeated failures, so this is not kept short.
                 'timeout' => 30,
+                // Name the browser's address to the server (IMAP ID,
+                // x-originating-ip), so its log and its own limits see the
+                // client rather than this host. Dovecot believes it only from
+                // login_trusted_networks.
+                'forward_client' => true,
             ],
             'smtp' => [
                 'host' => '127.0.0.1',
@@ -153,6 +158,11 @@ final class Config
                 'secure' => true,
                 'idle_timeout' => 3600,
                 'lifetime' => 43200,
+                // A shorter lifetime for sessions the panel opened, in
+                // seconds; null for the same as above. Nothing tells webmail
+                // when the panel takes its user's access away, so this is how
+                // long such a session can outlast it.
+                'sso_lifetime' => null,
             ],
             'storage' => [
                 // Each mailbox's settings and collected addresses.

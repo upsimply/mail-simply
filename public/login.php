@@ -27,7 +27,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST' || ! $config->bool('login.e
     exit;
 }
 
-$address = trim((string) ($_POST['address'] ?? ''));
+// Lower-cased, as the mail server reads it: the address becomes the sender of
+// everything this session writes.
+$address = mb_strtolower(trim((string) ($_POST['address'] ?? '')));
 $password = (string) ($_POST['password'] ?? '');
 $expected = (string) ($_SESSION['login_csrf'] ?? '');
 
@@ -49,23 +51,27 @@ if ($address === '' || $password === '' || strlen($address) > 254 || strlen($pas
 $throttle = new LoginThrottle($config->string('storage.throttle'), $config->int('login.max_attempts'), $config->int('login.max_attempts_per_client'));
 $client = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
 
-if ($throttle->blocked($address, $client)) {
+// The attempt is counted before the mail server is asked, so guesses sent
+// side by side cannot all get through on a count none of them has added to.
+if (! $throttle->attempt($address, $client)) {
     $fail('Too many failed sign-in attempts. Wait a few minutes and try again.', $address);
 }
 
 try {
     $imap = Client::connect(Mailbox::serverOptions($config, 'imap'));
+    $imap->identify($config->bool('imap.forward_client') ? $client : '');
     $imap->authenticate($address, $password);
     $imap->logout();
 } catch (AuthenticationFailed) {
-    $throttle->failed($address, $client);
     $fail('The email address or password is incorrect.', $address);
 } catch (Throwable $e) {
+    // Nothing was guessed: the attempt is given back.
+    $throttle->withdraw($address, $client);
     Log::error('Signing in with a password failed.', ['address' => $address, 'error' => $e->getMessage()]);
     $fail('The mail server cannot be reached right now. Try again in a moment.', $address);
 }
 
-$throttle->succeeded($address);
+$throttle->succeeded($address, $client);
 $session->signIn($address, '', $password);
 
 header('Location: ./');

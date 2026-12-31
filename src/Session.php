@@ -108,8 +108,15 @@ final class Session
 
         $now = time();
 
+        $lifetime = $this->config->int('session.lifetime');
+        $signOnLifetime = $this->config->int('session.sso_lifetime');
+
+        if (($_SESSION['grant']['master'] ?? false) && $signOnLifetime > 0) {
+            $lifetime = min($lifetime, $signOnLifetime);
+        }
+
         if ($now - $_SESSION['seen_at'] > $this->config->int('session.idle_timeout')
-            || $now - $_SESSION['created_at'] > $this->config->int('session.lifetime')) {
+            || $now - $_SESSION['created_at'] > $lifetime) {
             $this->signOut();
 
             return null;

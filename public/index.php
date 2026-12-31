@@ -517,7 +517,7 @@ if ($grant === null) {
             </div>
 
             <div class="editor-wrap">
-                <div class="editor" x-ref="editor" x-show="composer.html" contenteditable="true" @input="touch()" @paste="pasteInto($event)" :aria-label="t('Message')" role="textbox" aria-multiline="true"></div>
+                <div class="editor" x-ref="editor" x-show="composer.html" contenteditable="true" x-init="sealEditor($el)" @input="touch()" @paste="pasteInto($event)" :aria-label="t('Message')" role="textbox" aria-multiline="true"></div>
                 <textarea class="editor plain" x-ref="plainEditor" x-show="!composer.html" x-model="composer.text" @input="touch()" :aria-label="t('Message')"></textarea>
             </div>
 
@@ -562,7 +562,7 @@ if ($grant === null) {
                     </label>
                     <div class="form-row">
                         <span class="form-label" x-text="t('Signature')"></span>
-                        <div class="form-control small-editor" x-ref="signatureEditor" contenteditable="true" role="textbox" aria-multiline="true" :aria-label="t('Signature')" x-init="$el.innerHTML = settingsForm.signature"></div>
+                        <div class="form-control small-editor" x-ref="signatureEditor" contenteditable="true" role="textbox" aria-multiline="true" :aria-label="t('Signature')" x-init="$el.innerHTML = settingsForm.signature; sealEditor($el)" @paste="pasteHtml($event)" @drop.prevent></div>
                         <span class="form-hint" x-text="t('Added to the messages you write.')"></span>
                     </div>
                     <label class="form-row">

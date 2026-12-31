@@ -18,6 +18,79 @@ document.addEventListener('alpine:init', () => {
     const AUTOSAVE_INTERVAL = 30000;
     const EMAIL = /^[^\s@<>(),;:"\\[\]]+@[^\s@<>(),;:"\\[\]]+\.[^\s@<>(),;:"\\[\]]+$/;
 
+    /*
+     * What pasted HTML may keep. The editors are part of this document, and
+     * Alpine reads every attribute of what lands in it: an x-init or @click
+     * copied from another page would run here. So a paste is rebuilt from
+     * these lists, the way the server rebuilds a message, and nothing else
+     * comes through. The server cleans it again when it is sent.
+     */
+    const PASTE_ELEMENTS = new Set([
+        'a', 'b', 'blockquote', 'br', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'li',
+        'ol', 'p', 'pre', 's', 'span', 'strike', 'strong', 'sub', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th',
+        'thead', 'tr', 'u', 'ul',
+    ]);
+    const PASTE_DROPPED = new Set([
+        'script', 'style', 'template', 'iframe', 'frame', 'object', 'embed', 'form', 'input', 'button', 'select',
+        'textarea', 'svg', 'math', 'audio', 'video', 'canvas', 'link', 'meta', 'base', 'title', 'head', 'noscript',
+    ]);
+    const PASTE_ATTRIBUTES = new Set(['style', 'colspan', 'rowspan', 'alt', 'width', 'height', 'align']);
+    const XHTML = 'http://www.w3.org/1999/xhtml';
+
+    const cleanPastedHtml = (html) => {
+        // Parsed into a document of its own, which runs and loads nothing.
+        const source = new DOMParser().parseFromString(html, 'text/html');
+        const output = source.createElement('div');
+
+        const copy = (from, into) => {
+            for (const node of from.childNodes) {
+                if (node.nodeType === Node.TEXT_NODE) {
+                    into.appendChild(source.createTextNode(node.nodeValue));
+                    continue;
+                }
+
+                if (node.nodeType !== Node.ELEMENT_NODE || node.namespaceURI !== XHTML || PASTE_DROPPED.has(node.localName)) {
+                    continue;
+                }
+
+                if (!PASTE_ELEMENTS.has(node.localName)) {
+                    copy(node, into);
+                    continue;
+                }
+
+                const element = source.createElement(node.localName);
+
+                for (const attribute of node.attributes) {
+                    if (PASTE_ATTRIBUTES.has(attribute.name)) {
+                        element.setAttribute(attribute.name, attribute.value);
+                    }
+                }
+
+                const href = node.localName === 'a' ? (node.getAttribute('href') || '').trim() : '';
+                const src = node.localName === 'img' ? (node.getAttribute('src') || '').trim() : '';
+
+                if (/^(https?:|mailto:)/i.test(href)) {
+                    element.setAttribute('href', href);
+                }
+
+                if (node.localName === 'img') {
+                    if (!/^(https?:\/\/|data:image\/(png|jpe?g|gif|webp);base64,)/i.test(src)) {
+                        continue;
+                    }
+
+                    element.setAttribute('src', src);
+                }
+
+                copy(node, element);
+                into.appendChild(element);
+            }
+        };
+
+        copy(source.body, output);
+
+        return output.innerHTML;
+    };
+
     const translate = (text, replace = {}) => {
         let line = LINES[text] ?? text;
 
@@ -1577,6 +1650,34 @@ document.addEventListener('alpine:init', () => {
         },
 
         /**
+         * Keep Alpine out of an editor: whatever is put into it later -- a
+         * quoted message, a paste -- is content, never directives to run.
+         * The element's own bindings are in place by the next tick, and
+         * Alpine skips everything under an element marked this way.
+         */
+        sealEditor(element) {
+            this.$nextTick(() => {
+                element._x_ignore = true;
+            });
+        },
+
+        /**
+         * Formatted text pasted into an editor goes in rebuilt from the
+         * elements and attributes mail has a use for, and nothing else.
+         * Plain text is left to the browser.
+         */
+        pasteHtml(event) {
+            const html = event.clipboardData?.getData('text/html');
+
+            if (!html) {
+                return;
+            }
+
+            event.preventDefault();
+            document.execCommand('insertHTML', false, cleanPastedHtml(html));
+        },
+
+        /**
          * Images pasted from the clipboard go into the text as data: URLs;
          * sending turns them into parts of the message.
          */
@@ -1584,6 +1685,7 @@ document.addEventListener('alpine:init', () => {
             const files = [...(event.clipboardData?.files || [])].filter((file) => file.type.startsWith('image/'));
 
             if (!files.length) {
+                this.pasteHtml(event);
                 return;
             }
 
